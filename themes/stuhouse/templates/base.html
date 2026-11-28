@@ -57,7 +57,7 @@
         })();
     </script>
 </head>
-<body{% if article %} data-slug="{{ article.slug }}"{% endif %}>
+<body{% if article and article.status == 'published' %} data-slug="{{ article.slug|e }}"{% endif %}>
     {% include 'includes/nav.html' %}
 
     <main class="site-main">
@@ -67,7 +67,7 @@
     {% include 'includes/footer.html' %}
 
     <script src="{{ SITEURL }}/theme/js/main.js" defer></script>
-    <script src="{{ SITEURL }}/theme/js/views.js" defer></script>
+    <script src="{{ SITEURL }}/theme/js/views.js?v=2" defer></script>
 
     {% block scripts %}{% endblock %}
 </body>

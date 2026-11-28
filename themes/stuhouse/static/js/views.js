@@ -1,7 +1,8 @@
 (function () {
     'use strict';
 
-    var WORKER_BASE = 'https://views.chenxiaosheng.com';
+    var SITE_ORIGIN = 'https://www.chenxiaosheng.com';
+    var COUNT_URL = 'https://views.chenxiaosheng.com/v/count';
     var SEEDS_URL = '/theme/data/view-seeds.json';
 
     var fmt = (typeof Intl !== 'undefined' && Intl.NumberFormat)
@@ -9,55 +10,49 @@
         : { format: function (n) { return String(n); } };
 
     function fetchJson(url, opts) {
-        return fetch(url, opts || { credentials: 'omit', cache: 'no-store' })
+        return fetch(url, opts || { credentials: 'omit' })
             .then(function (r) {
                 if (!r.ok) throw new Error('HTTP ' + r.status);
                 return r.json();
             });
     }
 
-    function showSiteStats() {
-        var wrap = document.getElementById('site-stats-wrap');
-        if (!wrap) return;
-        fetchJson(WORKER_BASE + '/v/site').then(function (data) {
-            var pvEl = document.getElementById('site-pv');
-            var uvEl = document.getElementById('site-uv');
-            if (pvEl) pvEl.textContent = fmt.format(data.pv || 0);
-            if (uvEl) uvEl.textContent = fmt.format(data.uv || 0);
-            wrap.hidden = false;
-        }).catch(function (err) {
-            console.warn('[views] site stats unavailable:', err.message);
-        });
-    }
-
-    function showArticlePv() {
-        var slug = document.body && document.body.dataset ? document.body.dataset.slug : null;
-        if (!slug) return;
-        var wrap = document.getElementById('article-pv-wrap');
-        if (!wrap) return;
-
-        var seedsPromise = fetchJson(SEEDS_URL).catch(function () { return {}; });
-        var pvPromise = fetchJson(WORKER_BASE + '/v/' + encodeURIComponent(slug))
-            .catch(function (err) {
-                console.warn('[views] article pv unavailable:', err.message);
-                return null;
-            });
-
-        Promise.all([seedsPromise, pvPromise]).then(function (results) {
-            var seeds = results[0] || {};
-            var pvData = results[1];
-            if (!pvData) return; // worker down → keep hidden
-            var seedVal = (typeof seeds[slug] === 'number') ? seeds[slug] : 0;
-            var total = seedVal + (pvData.pv || 0);
-            var el = document.getElementById('article-pv');
-            if (el) el.textContent = fmt.format(total);
-            wrap.hidden = false;
-        });
+    function isCount(value) {
+        return Number.isSafeInteger(value) && value >= 0;
     }
 
     function init() {
-        showSiteStats();
-        showArticlePv();
+        if (window.location.origin !== SITE_ORIGIN) return;
+
+        var siteWrap = document.getElementById('site-stats-wrap');
+        var articleWrap = document.getElementById('article-pv-wrap');
+        var slug = articleWrap && document.body.dataset.slug;
+        if (!siteWrap && !slug) return;
+
+        var seeds = slug ? fetchJson(SEEDS_URL).catch(function () { return {}; }) : null;
+        fetchJson(COUNT_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+            credentials: 'omit',
+            body: slug || ''
+        }).then(function (data) {
+            if (!data) return;
+            if (siteWrap && isCount(data.pv) && isCount(data.uv)) {
+                document.getElementById('site-pv').textContent = fmt.format(data.pv);
+                document.getElementById('site-uv').textContent = fmt.format(data.uv);
+                siteWrap.hidden = false;
+            }
+            if (seeds && isCount(data.articlePv)) {
+                return seeds.then(function (values) {
+                    var seed = values && values[slug];
+                    var total = (isCount(seed) ? seed : 0) + data.articlePv;
+                    document.getElementById('article-pv').textContent = fmt.format(total);
+                    articleWrap.hidden = false;
+                });
+            }
+        }).catch(function (err) {
+            console.warn('[views] stats unavailable:', err.message);
+        });
     }
 
     if (document.readyState === 'loading') {

@@ -14,7 +14,7 @@ from pymdownx.superfences import fence_code_format
 
 JINJA_FILTERS = { 'shuffle' : shuffle }
 PLUGIN_PATHS = ["plugins"]
-PLUGINS = ['pelican_related', 'tag_cloud', 'sitemap']
+PLUGINS = ['pelican_related', 'tag_cloud', 'sitemap', 'published_slugs']
 
 THEME = 'themes/stuhouse'
 
