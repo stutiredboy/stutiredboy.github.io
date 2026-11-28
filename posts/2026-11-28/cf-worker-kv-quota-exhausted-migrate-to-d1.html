@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>记一次博客 Worker KV 被写爆的排查与迁移 &middot; 小生说大声讲</title>
+
+            <meta name="description" content="今年 4 月给静态博客加了一套 Cloudflare Worker + KV 的浏览量计数，本以为个人小站每天 1,000 次写入绰绰有余，最近还是被写爆了。记录一下排查过程、顺藤摸瓜查到的 Bytespider 流量，以及最终收紧入口并迁到 Cloudflare D1 的做法。">
+            <link rel="canonical" href="https://www.chenxiaosheng.com/posts/2026-11-28/cf-worker-kv-quota-exhausted-migrate-to-d1.html">
+            <meta property="og:type" content="article">
+            <meta property="og:title" content="记一次博客 Worker KV 被写爆的排查与迁移">
+            <meta property="og:url" content="https://www.chenxiaosheng.com/posts/2026-11-28/cf-worker-kv-quota-exhausted-migrate-to-d1.html">
+            <meta property="og:description" content="今年 4 月给静态博客加了一套 Cloudflare Worker + KV 的浏览量计数，本以为个人小站每天 1,000 次写入绰绰有余，最近还是被写爆了。记录一下排查过程、顺藤摸瓜查到的 Bytespider 流量，以及最终收紧入口并迁到 Cloudflare D1 的做法。">
+            <meta property="og:site_name" content="小生说大声讲">
+            <meta name="twitter:card" content="summary">
+            <meta name="twitter:title" content="记一次博客 Worker KV 被写爆的排查与迁移">
+            <meta name="twitter:description" content="今年 4 月给静态博客加了一套 Cloudflare Worker + KV 的浏览量计数，本以为个人小站每天 1,000 次写入绰绰有余，最近还是被写爆了。记录一下排查过程、顺藤摸瓜查到的 Bytespider 流量，以及最终收紧入口并迁到 Cloudflare D1 的做法。">
+
+    <link rel="stylesheet" href="https://www.chenxiaosheng.com/theme/css/main.css">
+    <link rel="stylesheet" href="https://www.chenxiaosheng.com/theme/css/pygments-nord.css">
+
+        <link rel="alternate" type="application/atom+xml" href="https://www.chenxiaosheng.com/feeds/all.atom.xml" title="小生说大声讲 ATOM Feed">
+
+    <link rel="icon" href="https://www.chenxiaosheng.com/favicon.ico">
+
+    <script>
+        (function () {
+            try {
+                var stored = localStorage.getItem('theme');
+                var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+                var theme = stored || (prefersDark ? 'dark' : 'light');
+                document.documentElement.setAttribute('data-theme', theme);
+            } catch (e) {
+                document.documentElement.setAttribute('data-theme', 'light');
+            }
+        })();
+    </script>
+</head>
+<body data-slug="cf-worker-kv-quota-exhausted-migrate-to-d1">
+<header class="site-header">
+    <div class="site-header-inner">
+        <a href="https://www.chenxiaosheng.com/" class="site-brand">小生说大声讲</a>
+        <nav class="site-nav">
+            <a href="https://www.chenxiaosheng.com/archives.html">归档</a>
+            <a href="https://www.chenxiaosheng.com/pages/about.html">简介</a>
+            <a href="https://www.chenxiaosheng.com/feeds/all.atom.xml" aria-label="RSS" class="site-nav-icon">
+<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/></svg>            </a>
+            <button type="button" class="theme-toggle" aria-label="切换主题">
+                <span class="theme-toggle-icon theme-toggle-sun"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg></span>
+                <span class="theme-toggle-icon theme-toggle-moon"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></span>
+            </button>
+        </nav>
+    </div>
+</header>
+    <main class="site-main">
+<div class="article-layout">
+    <article class="article">
+        <header class="article-header">
+            <h1 class="article-title">记一次博客 Worker KV 被写爆的排查与迁移</h1>
+<div class="article-meta">
+    <span class="article-meta-item">
+<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>        <time datetime="2026-11-28T11:30:00+08:00">2026-11-28 11:30</time>
+    </span>
+    <span class="article-meta-item">
+<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>        约 22 分钟阅读
+    </span>
+    <span class="article-meta-item" id="article-pv-wrap" hidden>
+<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>        <span id="article-pv"></span> 次阅读
+    </span>
+    <span class="article-meta-item article-meta-tags">
+<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg><a href="https://www.chenxiaosheng.com/tag/cloudflare.html">cloudflare</a> · <a href="https://www.chenxiaosheng.com/tag/worker.html">worker</a> · <a href="https://www.chenxiaosheng.com/tag/d1.html">d1</a> · <a href="https://www.chenxiaosheng.com/tag/kv.html">kv</a> · <a href="https://www.chenxiaosheng.com/tag/blog.html">blog</a>    </span>
+</div>        </header>
+
+        <div class="article-content entry-content">
+            <p>今年 4 月给博客翻新主题时，顺手用 Cloudflare Worker 搭了一套浏览量统计，后端存储直接选了 Workers KV（过程见<a href="/posts/2026-04-19/pageview-counter-with-cf-worker-kv.html">用 Cloudflare Worker + KV 给静态博客加一个浏览量计数</a>）。当时觉得自己这只是个访问量很小的个人博客，KV 免费档每天 1,000 次写入怎么也够用了，结果没过多久还是被打脸了：最近发现 KV 的写配额直接被写爆了。</p>
+<p>好在博客正文是静态页面，直接托管在 GitHub Pages 上，原代码里也做了兜底——KV 写入报错时会返回 0，所以站点正常阅读完全不受影响。但看着统计配额天天见底总不是办法，还是得查清楚到底是怎么写爆的，顺便把方案彻底理顺。</p>
+<h2>先看看原来是怎么写的</h2>
+<p>查线上数据之前，先回头翻了一遍当时写的 Worker 代码和前端脚本。不看不要紧，光看代码本身就能发现几个埋得挺深的问题：</p>
+<ol>
+<li>正常打开一篇文章，就会触发 2 到 3 次 KV 写入。原来的前端脚本在页面加载时会分别请求 <code>/v/site</code> 和 <code>/v/&lt;slug&gt;</code> 两个接口：前者对 <code>site:pv</code> 做一次读改写，后者对 <code>pv:&lt;slug&gt;</code> 做一次读改写；如果这个 IP 是当天第一次访问，还要再写一条 <code>uv_today:&lt;YYYYMMDD&gt;:&lt;hash&gt;</code>。按 KV 免费档每天 1,000 次写入来算，如果访问的都是文章页，大约 333 次新 IP 访问或者 500 次重复 IP 访问就会耗尽额度。除此之外，每次请求 <code>/v/site</code> 还会调用 <code>list()</code> 统计当天有多少个 UV 键，而 <code>list()</code> 在免费档里同样只有每天 1,000 次限额。</li>
+<li>计数入口基本处于不设防状态。当时只在返回响应时加了 <code>Access-Control-Allow-Origin</code>，却忽略了一件很基础的事：CORS 限制的是浏览器脚本能否读取响应，并不会阻止请求落到后端，更何况当时的 <code>withCors</code> 是在写完 KV 之后才加的。顺手拿本地脚本测了一下，不带 <code>Origin</code> 的 <code>HEAD</code> 请求、第三方域名的 <code>OPTIONS</code> 预检，甚至随便拼一个根本不存在的路径 <code>/v/not-a-known-post</code>，都会直接穿透进去完成 KV 写入。</li>
+<li>整站 PV 集中在 <code>site:pv</code> 这一个键上反复读改写。KV 对单个键本身有每秒 1 次的写入限制，而且是最终一致模型，并发稍微高一点，丢计数几乎是难免的。</li>
+</ol>
+<p>贴一段旧版 <code>worker/src/index.ts</code> 的路由分发逻辑，问题一目了然：</p>
+<div class="highlight"><pre><span></span><code><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">path</span><span class="w"> </span><span class="o">===</span><span class="w"> </span><span class="s2">&quot;/v/site&quot;</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="nx">withCors</span><span class="p">(</span><span class="k">await</span><span class="w"> </span><span class="nx">handleSite</span><span class="p">(</span><span class="nx">request</span><span class="p">,</span><span class="w"> </span><span class="nx">env</span><span class="p">),</span><span class="w"> </span><span class="nx">origin</span><span class="p">);</span>
+<span class="p">}</span>
+
+<span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">path</span><span class="p">.</span><span class="nx">startsWith</span><span class="p">(</span><span class="s2">&quot;/v/&quot;</span><span class="p">))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="kd">const</span><span class="w"> </span><span class="nx">slug</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">path</span><span class="p">.</span><span class="nx">slice</span><span class="p">(</span><span class="mf">3</span><span class="p">);</span>
+<span class="w">    </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="o">!</span><span class="nx">SLUG_RE</span><span class="p">.</span><span class="nx">test</span><span class="p">(</span><span class="nx">slug</span><span class="p">))</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="k">return</span><span class="w"> </span><span class="nx">withCors</span><span class="p">(</span><span class="nx">json</span><span class="p">({</span><span class="w"> </span><span class="nx">error</span><span class="o">:</span><span class="w"> </span><span class="s2">&quot;invalid slug&quot;</span><span class="w"> </span><span class="p">},</span><span class="w"> </span><span class="mf">400</span><span class="p">),</span><span class="w"> </span><span class="nx">origin</span><span class="p">);</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="nx">withCors</span><span class="p">(</span><span class="k">await</span><span class="w"> </span><span class="nx">handleSlug</span><span class="p">(</span><span class="nx">slug</span><span class="p">,</span><span class="w"> </span><span class="nx">env</span><span class="p">),</span><span class="w"> </span><span class="nx">origin</span><span class="p">);</span>
+<span class="p">}</span>
+</code></pre></div>
+<p>既没校验 HTTP 方法，也没校验 <code>Origin</code> 和文章是否存在，只要路径长得像 <code>/v/xxx</code> 就直接往 KV 里写。当年写完跑通就上线了，确实想得太简单了。</p>
+<h2>查线上数据：谁把配额吃掉了？</h2>
+<p>代码有漏洞只是前提，这次突然写爆到底是谁触发的，还是得看生产数据。通过本地已登录的 <code>wrangler</code> 拿到凭据，调 Cloudflare 的 GraphQL Analytics API，把最近几天的 KV 操作记录（<code>kvOperationsAdaptiveGroups</code>）和计数子域 <code>views.chenxiaosheng.com</code> 的请求明细（<code>httpRequestsAdaptiveGroups</code>）拉出来对照了一下。</p>
+<p>KV 免费档的日配额按 UTC 自然日计算（对应北京时间每天 08:00 重置）。拉出来的三天数据如下：</p>
+<table>
+<thead>
+<tr>
+<th>KV 配额日（UTC）</th>
+<th style="text-align: right;"><code>/v/*</code> 请求数</th>
+<th style="text-align: right;">Bytespider 请求数</th>
+<th style="text-align: right;">KV 写入指标</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2026-11-25</td>
+<td style="text-align: right;">63</td>
+<td style="text-align: right;">12</td>
+<td style="text-align: right;">108</td>
+</tr>
+<tr>
+<td>2026-11-26</td>
+<td style="text-align: right;">1,272</td>
+<td style="text-align: right;">661（约 52%）</td>
+<td style="text-align: right;">1,123</td>
+</tr>
+<tr>
+<td>2026-11-27</td>
+<td style="text-align: right;">965</td>
+<td style="text-align: right;">475（约 49%）</td>
+<td style="text-align: right;">1,112</td>
+</tr>
+</tbody>
+</table>
+<p>顺着时间线再往下细看，基本就能对上号了：</p>
+<ol>
+<li>11 月 26 日这个配额日，最后一批 KV 写入出现在北京时间 27 日 02:20；到了 11 月 27 日这个配额日，北京时间 16:10 之后就再也没有新的写入记录了。但在写入停止之后，KV 的读操作和 <code>list</code> 操作依然在继续，直到次日 08:00 重置才恢复。虽然 Cloudflare Analytics 的采样指标和计费计数口径略有出入，这里也没有抓到 KV 返回的 429 明细，不过这个「写停了、读还在」的走势已经和日写配额耗尽高度吻合。</li>
+<li>28 日 08:05 左右还出现了一次约 381 次 <code>delete</code> 的峰值，这和每天定时归档并删除前一天 <code>uv_today</code> 键的 Cron 任务正好对得上。</li>
+<li>至于突然冒出来的上千次 <code>/v/*</code> 请求，有一半左右都带着同一个 User-Agent：<code>Bytespider</code>。</li>
+</ol>
+<h3>顺便吐槽一下 Bytespider</h3>
+<p>查了一下 Cloudflare 的爬虫目录，Bytespider 是字节跳动（ByteDance）运营的爬虫，官方目录里将其归类为 AI 爬虫（用于模型训练或检索抓取的自动化程序；有意思的是，在请求明细里 Cloudflare 大多把它标成了 <code>Search Engine Crawler</code>）。</p>
+<p>说实在的，看到这个结果还是有点无奈的。我这里只是一个很小的个人站点，拢共也就五十几篇文章，平时写点工作排查记录和学习笔记，更新频率也不算高。天天过来不停地抓，连页面上的统计接口都不放过，真不知道在爬些什么——既把我这点免费 KV 配额霍霍完了，两边服务器来来回回空转，纯属浪费能源。</p>
+<p>现有监控数据没法直接区分 Bytespider 是抓正文时执行了页面里的 JS，还是直接拿着统计 URL 去请求接口，但无论哪种情况，把计数接口和爬虫规则都收紧都是躲不开的。</p>
+<h2>怎么改：收紧入口，把存储迁到 D1</h2>
+<p>理清原因之后，改动主要围绕两件事：一是把不适合高频写入的 KV 换成 D1 并合并前端请求，二是把计数入口的校验漏洞补上，顺带更新 <code>robots.txt</code>。</p>
+<h3>为什么选 Cloudflare D1</h3>
+<p>一开始也想过要不要留在 KV 里「省着用」，比如把前端两次请求合并成一次，或者加一层缓存。但算了一下账，哪怕合并成一次请求，每次访问照样要写站点 PV、文章 PV 和当天 UV 键，单键每秒 1 次的写入限制和并发丢计数的问题依然解决不了。</p>
+<p>所以干脆迁到了 Cloudflare D1（Cloudflare 提供的基于 SQLite 的托管关系型数据库服务）。相比 KV，它有几个明显合适的地方：</p>
+<ol>
+<li>免费档每天提供 <strong>10 万行写入和 500 万行读取</strong>，对个人博客来说空间宽裕得多，日常计数链路的 KV 读、写、列表、删除操作可以全部降为 0。</li>
+<li>支持标准的 SQL 事务与 <code>batch</code> 批处理，PV 直接用 <code>pv = pv + 1</code> 做原子增量，不再有读改写丢计数的问题。</li>
+<li>UV 去重可以用联合主键配合触发器直接落表，不需要再每次请求都去 <code>list()</code> 扫描当天的全部访客键。</li>
+</ol>
+<p>说到这里也顺便给 Cloudflare 点个赞。对这位「赛博菩萨」一直挺有好感的，从 DNS、Workers、KV 到 D1 和限流，免费档给的额度都很实在，让个人站长和个人开发者一分钱都不用花就能把不少基础设施能力直接跑起来，平时折腾点小站或小工具着实省心。</p>
+<p>表结构很简单，三张表加一个触发器（<code>worker/migrations/0001_create_view_counters.sql</code>）：</p>
+<div class="highlight"><pre><span></span><code><span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">site_stats</span><span class="w"> </span><span class="p">(</span>
+<span class="w">    </span><span class="n">id</span><span class="w"> </span><span class="nb">INTEGER</span><span class="w"> </span><span class="k">PRIMARY</span><span class="w"> </span><span class="k">KEY</span><span class="w"> </span><span class="k">CHECK</span><span class="w"> </span><span class="p">(</span><span class="n">id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1</span><span class="p">),</span>
+<span class="w">    </span><span class="n">pv</span><span class="w"> </span><span class="nb">INTEGER</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="w"> </span><span class="k">CHECK</span><span class="w"> </span><span class="p">(</span><span class="n">pv</span><span class="w"> </span><span class="o">&gt;=</span><span class="w"> </span><span class="mi">0</span><span class="p">),</span>
+<span class="w">    </span><span class="n">uv</span><span class="w"> </span><span class="nb">INTEGER</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="w"> </span><span class="k">CHECK</span><span class="w"> </span><span class="p">(</span><span class="n">uv</span><span class="w"> </span><span class="o">&gt;=</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span>
+<span class="p">)</span><span class="w"> </span><span class="k">STRICT</span><span class="p">;</span>
+
+<span class="k">INSERT</span><span class="w"> </span><span class="k">INTO</span><span class="w"> </span><span class="n">site_stats</span><span class="w"> </span><span class="p">(</span><span class="n">id</span><span class="p">,</span><span class="w"> </span><span class="n">pv</span><span class="p">,</span><span class="w"> </span><span class="n">uv</span><span class="p">)</span><span class="w"> </span><span class="k">VALUES</span><span class="w"> </span><span class="p">(</span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">);</span>
+
+<span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">article_views</span><span class="w"> </span><span class="p">(</span>
+<span class="w">    </span><span class="n">slug</span><span class="w"> </span><span class="nb">TEXT</span><span class="w"> </span><span class="k">PRIMARY</span><span class="w"> </span><span class="k">KEY</span><span class="p">,</span>
+<span class="w">    </span><span class="n">pv</span><span class="w"> </span><span class="nb">INTEGER</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="w"> </span><span class="k">CHECK</span><span class="w"> </span><span class="p">(</span><span class="n">pv</span><span class="w"> </span><span class="o">&gt;=</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span>
+<span class="p">)</span><span class="w"> </span><span class="k">STRICT</span><span class="p">,</span><span class="w"> </span><span class="k">WITHOUT</span><span class="w"> </span><span class="n">ROWID</span><span class="p">;</span>
+
+<span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">daily_visitors</span><span class="w"> </span><span class="p">(</span>
+<span class="w">    </span><span class="k">day</span><span class="w"> </span><span class="nb">TEXT</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="w"> </span><span class="k">CHECK</span><span class="w"> </span><span class="p">(</span><span class="k">length</span><span class="p">(</span><span class="k">day</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">8</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="k">day</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="n">GLOB</span><span class="w"> </span><span class="s1">&#39;*[^0-9]*&#39;</span><span class="p">),</span>
+<span class="w">    </span><span class="n">visitor_hash</span><span class="w"> </span><span class="nb">TEXT</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="w"> </span><span class="k">CHECK</span><span class="w"> </span><span class="p">(</span><span class="k">length</span><span class="p">(</span><span class="n">visitor_hash</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">64</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="n">visitor_hash</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="n">GLOB</span><span class="w"> </span><span class="s1">&#39;*[^0-9a-f]*&#39;</span><span class="p">),</span>
+<span class="w">    </span><span class="k">PRIMARY</span><span class="w"> </span><span class="k">KEY</span><span class="w"> </span><span class="p">(</span><span class="k">day</span><span class="p">,</span><span class="w"> </span><span class="n">visitor_hash</span><span class="p">)</span>
+<span class="p">)</span><span class="w"> </span><span class="k">STRICT</span><span class="p">,</span><span class="w"> </span><span class="k">WITHOUT</span><span class="w"> </span><span class="n">ROWID</span><span class="p">;</span>
+
+<span class="k">CREATE</span><span class="w"> </span><span class="k">TRIGGER</span><span class="w"> </span><span class="n">count_new_visitor</span>
+<span class="k">AFTER</span><span class="w"> </span><span class="k">INSERT</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">daily_visitors</span>
+<span class="k">BEGIN</span>
+<span class="w">    </span><span class="k">UPDATE</span><span class="w"> </span><span class="n">site_stats</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">uv</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">uv</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1</span><span class="p">;</span>
+<span class="k">END</span><span class="p">;</span>
+</code></pre></div>
+<p>这个触发器的好处是逻辑干净：往 <code>daily_visitors</code> 插 <code>(day, visitor_hash)</code> 时带上 <code>ON CONFLICT(day, visitor_hash) DO NOTHING</code>，当天首次出现的访客会触发 <code>uv + 1</code>，同一天重复访问则什么也不做。每天零点过五分的 Cron 任务只需要分批清理超过两天的 <code>daily_visitors</code> 旧记录，累计 UV 已经在首次写入时落库，清理不会影响总数。</p>
+<h3>合并请求与入口校验</h3>
+<p>接口层面把读写彻底拆开：</p>
+<ol>
+<li>前端 <code>views.js</code> 改成只发一次 <code>POST /v/count</code>（<code>Content-Type: text/plain</code>）。非文章页发空正文，文章页把当前文章的 <code>slug</code> 放进请求体，Worker 在一个 <code>db.batch()</code> 里同时更新整站 PV、当日 UV 与文章 PV，并返回 <code>{ pv, uv, articlePv }</code>。老文章的静态 seed 依旧保留在前端叠加，不混进数据库。</li>
+<li>原来的 <code>GET /v/site</code> 和 <code>GET /v/&lt;slug&gt;</code> 保留下来，但改成纯只读接口，并加上 60 秒的边缘缓存（<code>caches.default</code>），兼容旧页面或手动查看，不会再触发任何数据库写入。</li>
+</ol>
+<p>在请求真正碰到 D1 之前，Worker 会依次做几项检查，任一项不通过就直接返回错误：</p>
+<ol>
+<li>爬虫拦截：优先检查 Cloudflare 运行时注入的 <code>request.cf.verifiedBotCategory</code> 和 <code>botManagement.verifiedBot</code>，同时用正则兜底匹配常见的爬虫 User-Agent（包括 <code>Bytespider</code>、<code>GPTBot</code>、<code>ClaudeBot</code>、<code>Claude-Agent</code>、<code>Perplexity</code>、<code>meta-externalagent</code> 等），命中直接返回 <code>403</code>。</li>
+<li>方法与来源校验：写接口只允许 <code>POST</code>；校验 <code>Origin</code> 必须严格等于 <code>https://www.chenxiaosheng.com</code>，检查 <code>Sec-Fetch-Site</code>、<code>Content-Type: text/plain</code>，并限制请求体不超过 256 字节（超限返回 <code>413</code>）。其它诸如 <code>HEAD</code> 一类的请求直接返回 <code>405</code>。</li>
+<li>按 IP 限流：在 <code>wrangler.toml</code> 里挂上 Worker 的 Rate Limiting 绑定（<code>COUNT_LIMIT</code>），按当天加盐后的访客哈希限流，每 60 秒最多允许 30 次写入，超限返回 <code>429</code>。</li>
+<li>已发布文章白名单：给 Pelican 补了一个二十来行的小插件 <code>plugins/published_slugs.py</code>，每次构建站点时自动导出所有已发布文章的 <code>slug</code> 清单到 <code>/theme/data/published-slugs.json</code>。Worker 侧拉取并缓存这份清单（TTL 120 秒），遇到清单里没有的 <code>slug</code> 直接返回 <code>404</code>，防止被随便构造 URL 把 <code>article_views</code> 表写脏。</li>
+</ol>
+<p>核心的写入与校验路径在 <code>worker/src/index.ts</code> 里大概长这样（节选）：</p>
+<div class="highlight"><pre><span></span><code><span class="kd">const</span><span class="w"> </span><span class="nx">statements</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span>
+<span class="w">    </span><span class="nx">db</span><span class="p">.</span><span class="nx">prepare</span><span class="p">(</span><span class="sb">`INSERT INTO daily_visitors (day, visitor_hash) VALUES (?1, ?2)</span>
+<span class="sb">        ON CONFLICT(day, visitor_hash) DO NOTHING`</span><span class="p">).</span><span class="nx">bind</span><span class="p">(</span><span class="nx">day</span><span class="p">,</span><span class="w"> </span><span class="nx">hash</span><span class="p">),</span>
+<span class="w">    </span><span class="nx">db</span><span class="p">.</span><span class="nx">prepare</span><span class="p">(</span><span class="s2">&quot;UPDATE site_stats SET pv = pv + 1 WHERE id = 1&quot;</span><span class="p">),</span>
+<span class="p">];</span>
+<span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">slug</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nx">statements</span><span class="p">.</span><span class="nx">push</span><span class="p">(</span>
+<span class="w">        </span><span class="nx">db</span><span class="p">.</span><span class="nx">prepare</span><span class="p">(</span><span class="sb">`INSERT INTO article_views (slug, pv) VALUES (?1, 1)</span>
+<span class="sb">            ON CONFLICT(slug) DO UPDATE SET pv = pv + 1`</span><span class="p">).</span><span class="nx">bind</span><span class="p">(</span><span class="nx">slug</span><span class="p">),</span>
+<span class="w">        </span><span class="nx">db</span><span class="p">.</span><span class="nx">prepare</span><span class="p">(</span><span class="sb">`SELECT pv, uv, (SELECT pv FROM article_views WHERE slug = ?1) AS articlePv</span>
+<span class="sb">            FROM site_stats WHERE id = 1`</span><span class="p">).</span><span class="nx">bind</span><span class="p">(</span><span class="nx">slug</span><span class="p">),</span>
+<span class="w">    </span><span class="p">);</span>
+<span class="p">}</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nx">statements</span><span class="p">.</span><span class="nx">push</span><span class="p">(</span><span class="nx">db</span><span class="p">.</span><span class="nx">prepare</span><span class="p">(</span><span class="s2">&quot;SELECT pv, uv FROM site_stats WHERE id = 1&quot;</span><span class="p">));</span>
+<span class="p">}</span>
+<span class="kd">const</span><span class="w"> </span><span class="nx">results</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">db</span><span class="p">.</span><span class="nx">batch</span><span class="o">&lt;</span><span class="nx">Counts</span><span class="o">&gt;</span><span class="p">(</span><span class="nx">statements</span><span class="p">);</span>
+</code></pre></div>
+<h3>更新 <code>robots.txt</code></h3>
+<p>借着这次机会，也顺手把 <code>robots.txt</code> 理了一下。之前主站的 <code>robots.txt</code> 里只剩一条指向旧域名的 Sitemap，对各类爬虫基本没做约束。</p>
+<p>既然还希望保留 Google 和 Bing 的正常搜索收录，主站 <code>content/extra/robots.txt</code> 改成显式放行 <code>Googlebot</code> 和 <code>bingbot</code>，对其余常见抓取器以及默认 <code>User-agent: *</code> 全部禁止，并把 Sitemap 修正为当前域名：</p>
+<div class="highlight"><pre><span></span><code>User-agent: Googlebot
+User-agent: bingbot
+Allow: /
+
+User-agent: Amazonbot
+User-agent: Applebot-Extended
+User-agent: Bytespider
+User-agent: CCBot
+User-agent: ChatGPT-User
+User-agent: Claude-Agent
+User-agent: Claude-SearchBot
+User-agent: Claude-User
+User-agent: ClaudeBot
+User-agent: Google-Extended
+User-agent: GoogleOther
+User-agent: GPTBot
+User-agent: meta-externalagent
+User-agent: OAI-SearchBot
+User-agent: Perplexity-User
+User-agent: PerplexityBot
+Disallow: /
+
+User-agent: *
+Disallow: /
+
+Sitemap: https://www.chenxiaosheng.com/sitemap.xml
+</code></pre></div>
+<p>另外，计数子域 <code>views.chenxiaosheng.com/robots.txt</code> 是独立主机名，主站的规则管不到它，所以在 Worker 里给 <code>/robots.txt</code> 单独返回了全禁止规则：</p>
+<div class="highlight"><pre><span></span><code>User-agent: *
+Disallow: /
+</code></pre></div>
+<p>需要说明一下局限：<code>robots.txt</code> 只是抓取声明，能不能生效取决于对方守不守规矩。目前博客主站 <code>www.chenxiaosheng.com</code> 直接指向 GitHub Pages，没有走 Cloudflare 代理，加上博客源码仓库本身也是公开的，真正无视 <code>robots.txt</code> 的爬虫照样能抓到正文。这次改动主要是先把计数子域护住（<code>views.chenxiaosheng.com</code> 本身就在 Cloudflare 上）。</p>
+<h2>数据迁移与上线验证</h2>
+<p>因为线上已经积累了几个月的浏览量，切存储的时候不想从零重算，也不希望导入脚本重跑时把历史数据叠加两遍。整个切换分四步走完：</p>
+<ol>
+<li>先给 Worker 推一个带 <code>COUNTS_PAUSED=freeze</code> 的过渡版本，暂停旧 KV 的计数写入和定时归档，确保导出期间数值不再变化。连导出两份 SQL 文件用 <code>cmp</code> 比对完全一致，确认快照已经静止。</li>
+<li>通过 <code>worker/scripts/export_legacy_counts.py</code> 从 KV 拉出基线数据——冻结时整站 PV 为 <strong>14,240</strong>、累计 UV 为 <strong>12,301</strong>（包含 11 月 28 日 UTC 当天已经登记的 9 个访客哈希），以及 <strong>55 篇文章</strong>各自的 PV。生成的导入 SQL 里加了一张 <code>legacy_counts_import</code> 标记表，所有插入和更新都带 <code>NOT EXISTS (SELECT 1 FROM legacy_counts_import WHERE id = 1)</code> 条件。导入后特意重跑了一遍，确认第二次写入为 0 行，且生产库里的整站数值、55 篇文章 PV 和当日哈希与快照逐条吻合。</li>
+<li>正式部署连接 D1 的 Worker，检查线上版本的资源绑定，确认原有的 KV 绑定 <code>VIEWS</code> 已经彻底移除，只保留 <code>DB</code>、<code>COUNT_LIMIT</code> 和 <code>SALT_SECRET</code>。随后推送前端代码、Pelican 插件和 <code>robots.txt</code>，等待 GitHub Actions 完成 GitHub Pages 发布。</li>
+<li>上线后做了一轮黑盒与浏览器实测：</li>
+<li>用本地 Chromium 打开线上文章页，确认只发出了 1 次 <code>POST /v/count</code> 请求；整站 PV 从 <code>14,240</code> 变为 <code>14,241</code>，同日 UV 维持 <code>12,301</code> 不变，测试文章的 PV 从 <code>177</code> 增至 <code>178</code>。</li>
+<li>构造异常与爬虫请求做测试：<code>Bytespider</code> 和 <code>Claude-Agent</code> 均返回 <code>403</code>；非本站 <code>Origin</code> 返回 <code>403</code>；<code>HEAD /v/site</code> 返回 <code>405</code>；不存在的文章 slug 返回 <code>404</code>；超过 256 字节的请求体返回 <code>413</code>。</li>
+<li>旧接口 <code>GET /v/site</code> 和 <code>GET /v/&lt;slug&gt;</code> 仍然可读，返回带缓存头的累计数字；主站和计数子域的 <code>robots.txt</code> 均返回预期规则。</li>
+</ol>
+<p>至此，计数服务从 KV 切到 D1 的迁移完成，日常计数的 KV 操作量直接降为 0。</p>
+<h2>小结</h2>
+<p>折腾完这一轮，简单记几点教训和后续可调整的地方：</p>
+<ol>
+<li>Cloudflare Workers KV 主要适合「读多写少、允许最终一致」的配置与缓存场景，用来做逐请求的实时计数器并不合适。哪怕是个人小站，遇上几轮爬虫也很容易撞到免费档每天 1,000 次写入和列表上限，这类需要频繁增量更新的小统计，直接上 D1 会省心很多。</li>
+<li>公开接口不能把 CORS 当成访问控制。CORS 管的是浏览器能不能读返回值，拦不住请求落库；方法限制、来源校验、合法参数白名单和限流都应该放在访问存储之前。</li>
+<li><code>robots.txt</code> 只能防君子，且主站目前由 GitHub Pages 直出。如果后续发现异常抓取确实影响较大，再考虑把主站域名也接入 Cloudflare 代理并启用边缘拦截，这里暂不展开。</li>
+</ol>
+<h2>参考文档</h2>
+<ol>
+<li><a href="https://developers.cloudflare.com/kv/platform/pricing/">Cloudflare Workers KV Pricing</a></li>
+<li><a href="https://developers.cloudflare.com/kv/platform/limits/">Cloudflare Workers KV Limits</a></li>
+<li><a href="https://developers.cloudflare.com/d1/platform/pricing/">Cloudflare D1 Pricing</a></li>
+<li><a href="https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/">Cloudflare Workers Rate Limiting</a></li>
+<li><a href="https://developers.cloudflare.com/ai-crawl-control/reference/bots/">Cloudflare AI Crawl Control - Bots</a></li>
+<li><a href="https://www.rfc-editor.org/rfc/rfc9309.html">RFC 9309: Robots Exclusion Protocol</a></li>
+</ol>
+        </div>
+
+        <section class="article-related">
+            <h2 class="article-related-title">相关文章</h2>
+            <ul class="article-related-list">
+                <li><a href="https://www.chenxiaosheng.com/posts/2026-11-09/so-bizarre-issue-only-ai-can-investigate.html">这么吊诡的问题，只能让 AI 来查</a></li>
+                <li><a href="https://www.chenxiaosheng.com/posts/2026-08-15/hammerspoon-screen-sharing-and-smb-automount.html">用 Hammerspoon 搞定远程锁屏与 SMB 动态挂载</a></li>
+                <li><a href="https://www.chenxiaosheng.com/posts/2026-11-08/alloydb-express-transient-database.html">2 秒建库、闲置归零：从 Google AlloyDB Express 聊聊“瞬态数据库”到底是不是伪命题？</a></li>
+                <li><a href="https://www.chenxiaosheng.com/posts/2026-04-19/pageview-counter-with-cf-worker-kv.html">用 Cloudflare Worker + KV 给静态博客加一个浏览量计数</a></li>
+                <li><a href="https://www.chenxiaosheng.com/posts/2026-04-19/claude-refreshed-my-blog-this-weekend.html">Claude 在这个周末帮我翻新了博客</a></li>
+            </ul>
+        </section>
+
+        <section class="article-about">
+            <h2 class="article-about-title">关于作者</h2>
+            <p>热爱开源与分享。主要从事混合云、数据库 SaaS 等运维开发与相关团队管理工作。</p>
+            <p class="article-about-links">
+                <a href="https://github.com/stutiredboy" rel="me"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg> GitHub</a>
+                <a href="https://twitter.com/stutiredboy" rel="me"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg> Twitter</a>
+                <a href="http://weibo.com/stutiredboy" rel="me"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M9.31 8.17c-3.24.42-5.71 2.22-5.71 4.37 0 2.46 3.24 4.37 7.23 4.37s7.23-1.96 7.23-4.37c0-2.37-3.09-4.32-7.03-4.37zm-.23 7.33c-2.07.1-3.75-1.1-3.75-2.68 0-1.58 1.68-2.92 3.75-3.01 2.07-.09 3.75 1.1 3.75 2.68s-1.68 2.92-3.75 3.01zm1.48-4.47c-.79-.2-1.68.16-2 .8-.31.64.06 1.32.85 1.52.79.2 1.68-.16 2-.8.31-.64-.06-1.32-.85-1.52zm-1.68 1.29c-.15.24-.46.35-.69.25-.23-.1-.29-.37-.13-.61.15-.24.46-.35.69-.25.22.1.28.37.13.61zm6.79-7.69c-.42 0-.84.05-1.25.13-.3.06-.53.34-.53.66 0 .37.3.67.67.67.03 0 .07 0 .1-.01.29-.06.59-.09.9-.09 2.62 0 4.76 2.13 4.76 4.76 0 .6.3.9.67.9s.67-.3.67-.9c0-3.37-2.74-6.12-6.99-6.12zm1.17 2.62c-.15 0-.3.02-.45.05-.25.05-.45.28-.45.55 0 .31.25.56.56.56.03 0 .06 0 .08-.01.08-.02.16-.03.24-.03 1.01 0 1.84.82 1.84 1.84 0 .06-.01.11-.01.16 0 .31.25.56.56.56s.56-.25.56-.56c.01-.08.01-.15.01-.22 0-1.63-1.33-2.95-2.94-2.95zM7.39 2.25C4.81 2.25 2.25 4.68 2.25 7.82c0 .62.22.98.7.98.48 0 .7-.36.7-.98 0-2.31 1.85-4.05 3.74-4.05 2.01 0 3.74 1.74 3.74 4.05 0 .62.22.98.7.98.48 0 .7-.36.7-.98 0-3.14-2.56-5.57-5.14-5.57z"/></svg> Weibo</a>
+            </p>
+        </section>
+
+<section class="article-comments">
+    <h2 class="article-comments-title">评论</h2>
+    <p class="article-comments-hint">评论使用 GitHub Discussions 承载；留言需要 GitHub 账号。</p>
+    <div class="article-comments-container">
+        <script src="https://giscus.app/client.js"
+                data-repo="stutiredboy/stutiredboy.github.io"
+                data-repo-id="MDEwOlJlcG9zaXRvcnkxMzAwODI4NQ=="
+                data-category="Comments"
+                data-category-id="DIC_kwDOAMZ9nc4C7eK0"
+                data-mapping="pathname"
+                data-strict="0"
+                data-reactions-enabled="0"
+                data-emit-metadata="0"
+                data-input-position="bottom"
+                data-theme="preferred_color_scheme"
+                data-lang="zh-CN"
+                crossorigin="anonymous"
+                async>
+        </script>
+    </div>
+</section>
+    </article>
+
+<aside class="article-toc" aria-label="目录">
+    <div class="article-toc-sticky">
+        <p class="article-toc-title">目录</p>
+        <nav class="article-toc-list" data-toc></nav>
+    </div>
+</aside></div>
+    </main>
+
+<footer class="site-footer">
+    <div class="site-footer-inner">
+        <p>&copy; 2013&ndash;2026 ChenXiaosheng &middot; 基于 <a href="https://getpelican.com/">Pelican</a> 构建</p>
+        <p>除非另有声明，本站内容采用 <a href="https://creativecommons.org/licenses/by-nc-nd/4.0/deed.zh" rel="license">CC BY-NC-ND 4.0</a> 协议授权</p>
+        <p class="site-stats" id="site-stats-wrap" hidden>本站累计阅读 <span id="site-pv"></span> 次 · 访客 <span id="site-uv"></span> 人</p>
+        <p class="site-footer-generated">最后生成：2026-11-28 11:26:55</p>
+    </div>
+</footer>
+    <script src="https://www.chenxiaosheng.com/theme/js/main.js" defer></script>
+    <script src="https://www.chenxiaosheng.com/theme/js/views.js?v=2" defer></script>
+
+</body>
+</html>
